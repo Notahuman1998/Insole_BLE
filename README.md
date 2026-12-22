@@ -1,294 +1,283 @@
-# ADMIRE Smart Insole — ADC Quality Analysis & Calibration Guide
+# ADMIRE smart insole: ADC noise and calibration
 
-> **Summary:** This document records the full ADC noise investigation, experimental findings, calibration protocol, and hardware decisions made for the ADMIRE smart insole project using an ESP32, 8× FSR sensors, and a real-time WebSocket dashboard.
-
----
-
-## Table of Contents
-
-1. [Project Overview](#1-project-overview)
-2. [The Core Question](#2-the-core-question)
-3. [Key Concepts](#3-key-concepts)
-4. [Experiments Conducted](#4-experiments-conducted)
-5. [Results Summary](#5-results-summary)
-6. [What the Numbers Mean](#6-what-the-numbers-mean)
-7. [Root Cause Analysis](#7-root-cause-analysis)
-8. [Calibration Protocol](#8-calibration-protocol)
-9. [Hardware Decision](#9-hardware-decision)
-10. [Academic References](#10-academic-references)
-11. [Checklist for Next Teacher Session](#11-checklist-for-next-teacher-session)
+A smart insole with an ESP32, 8 FSR pressure sensors and a live web dashboard. This page covers how noisy the ESP32's ADC really is, what we measured, how to calibrate the sensors, and why we kept the hardware as it is.
 
 ---
 
-## 1. Project Overview
+## Contents
 
-The ADMIRE insole is a wearable sensor insole that measures plantar pressure using 8 FSR (Force Sensitive Resistor) sensors connected to an ESP32 microcontroller. Each FSR is read via a voltage divider circuit. The system streams data over WiFi/WebSocket to a real-time web dashboard with a 3D foot visualisation.
+1. [The insole](#1-the-insole)
+2. [The question](#2-the-question)
+3. [Background](#3-background)
+4. [Experiments](#4-experiments)
+5. [Results](#5-results)
+6. [Is a recording good enough?](#6-is-a-recording-good-enough)
+7. [What went wrong with the force machine](#7-what-went-wrong-with-the-force-machine)
+8. [How to calibrate](#8-how-to-calibrate)
+9. [Do we need new hardware?](#9-do-we-need-new-hardware)
+10. [References](#10-references)
+11. [Checklist for the next teacher session](#11-checklist-for-the-next-teacher-session)
 
-**Hardware stack:**
+---
+
+## 1. The insole
+
+The ADMIRE insole measures the pressure under the foot with 8 FSRs (force sensitive resistors) connected to an ESP32. Each FSR sits in a voltage divider. The data goes over WiFi and WebSocket to a live dashboard with a 3D foot.
+
+Hardware and firmware:
 - ESP32 (dual-core, FreeRTOS)
 - 8× FSR sensors in insole form factor
-- Voltage divider per FSR channel (reference resistor ~47 kΩ)
-- 16-sample hardware oversampling (ADC1 pins GPIO 32–39)
+- One voltage divider per FSR (reference resistor ~47 kΩ)
+- 16-sample oversampling (ADC1 pins GPIO 32–39)
 - WiFiManager + WebSocket + PROGMEM HTML dashboard
 
-**Important:** FSR sensors must be on **ADC1 pins (GPIO 32–39)**. ADC2 is disabled when WiFi is active on ESP32.
+> **Important:** the FSRs must be on ADC1 pins (GPIO 32–39). ADC2 doesn't work on the ESP32 while WiFi is on.
 
 ---
 
-## 2. The Core Question
+## 2. The question
 
-> *Is the ESP32's built-in ADC good enough for FSR calibration, or do we need an external ADC (e.g. ADS1115)?*
+Is the ESP32's built-in ADC good enough to calibrate the FSRs, or do we need an external one such as the ADS1115?
 
-This question was investigated across **7 recordings** with different conditions.
+We made 8 recordings under different conditions to find out.
 
 ---
 
-## 3. Key Concepts
+## 3. Background
 
-### ADC Code
-An ADC converts a continuous voltage into a whole integer number called a **code**. The ESP32 is 12-bit, meaning it outputs values from 0 to 4095. Each step (1 LSB) represents approximately **0.8 mV** of voltage, which through the voltage divider maps to roughly **58 Ω** of resistance change near the 38–47 kΩ operating range.
+### ADC code
+An ADC turns a voltage into a whole number called a code. The ESP32 has a 12-bit ADC, so its codes go from 0 to 4095. One step (1 LSB) is about 0.8 mV. Through the voltage divider, that is roughly 58 Ω of resistance near the 38–47 kΩ operating range.
 
-The ADC can only output whole numbers — it cannot say "2047.6". This is called **quantisation**.
+The ADC can only give whole numbers, so it can't say "2047.6". This is called quantisation.
 
-### Non-Linearity
-On an ideal ADC every step is exactly the same size. On the ESP32, the steps are uneven — some are wider, some narrower. This is called **non-linearity**. The practical effect is that equal force changes produce unequal ADC jumps depending on where in the voltage range you operate. The ESP32's non-linearity is worst near the rails (bottom 10% and top 10% of range). The `esp_adc_cal` library partially corrects this.
+### Non-linearity
+On an ideal ADC, every step is the same size. On the ESP32 some steps are wider than others, so the same change in force can give a different jump in the ADC depending on where you are in the voltage range. It is worst in the bottom 10% and top 10% of the range. The `esp_adc_cal` library corrects part of it.
 
-### Effective Number of Bits (ENOB)
-The formal IEEE 1057 metric for real-world ADC quality. Defined as:
+### Effective number of bits (ENOB)
+ENOB is the IEEE 1057 measure of how good an ADC is in practice:
 
 ```
 ENOB = (SINAD − 1.76) / 6.02
 ```
 
-The ESP32 12-bit ADC has an ENOB of approximately 9–10 bits in practice.
+The ESP32's 12-bit ADC has an ENOB of about 9–10 bits.
 
-### Noise Metrics
+### Noise metrics
 
 | Metric | Formula | What it tells you | Sensitive to outliers? |
 |---|---|---|---|
-| **Std Dev (σ)** | √(mean of squared deviations) | Overall spread | Yes — outliers get amplified |
-| **CV (%)** | σ / mean × 100 | Relative noise | Yes |
-| **MAD** | median(\|x − median(x)\|) | Typical sample deviation | No — robust to spikes |
-| **Peak-to-peak** | max − min | Worst-case swing | Very much |
+| Std dev (σ) | √(mean of squared deviations) | Overall spread | Yes, it amplifies them |
+| CV (%) | σ / mean × 100 | Noise relative to the mean | Yes |
+| MAD | median(\|x − median(x)\|) | How far a typical sample is from the median | No |
+| Peak-to-peak | max − min | The biggest swing | Very |
 
-**Rule of thumb:** When `std ≈ MAD`, the data is clean with no outliers. When `std >> MAD` (e.g. 5×), there is a sustained drift or spike event inflating the std.
+If `std ≈ MAD`, the data is clean. If `std >> MAD` (5× for example), a drift or a spike is pushing the std up.
 
-### Why Std Dev Can Be Below 1 LSB (58 Ω)
-If the signal is very stable, it only toggles between 2 adjacent codes (e.g. 38,808 and 38,866 Ω). The distribution is concentrated at one value with rare excursions to the neighbour. The std dev of such a distribution is much less than one step — not because the ADC has sub-step resolution, but because most readings are identical.
+### Why the std dev can be below 1 LSB (58 Ω)
+A very stable signal only switches between 2 neighbouring codes, for example 38,808 and 38,866 Ω. Most readings are identical, so the std dev is much smaller than one step. The ADC still can't see anything smaller than a step.
 
-- **std dev ≪ 1 LSB** → signal uses 1–2 codes, rock solid
-- **std dev ≈ 1–2 LSB** → normal, a few codes of variation
-- **std dev ≫ 1 LSB** → real noise or physical variation present
+- std dev ≪ 1 LSB: the signal uses 1–2 codes and is very stable
+- std dev ≈ 1–2 LSB: normal, a few codes of variation
+- std dev ≫ 1 LSB: there is real noise or a physical change
 
-### FSR Creep
-FSR sensors exhibit **creep**: under sustained constant load, resistance slowly drifts as the polymer material relaxes. Creep is worse at very light forces (high resistance / low compression) because the contact layer hasn't fully settled. At moderate force (10–25 kΩ) creep is minimal. The signature in data: `std >> MAD` with a monotonic drift across quarters.
+### FSR creep
+Under a constant load, the resistance of an FSR slowly drifts as the polymer relaxes. This is called creep. It is worse at very light forces (high resistance), because the contact layer hasn't fully settled, and very small at moderate force (10–25 kΩ). In the data you see `std >> MAD` and a steady drift in one direction across the four quarters of the recording.
 
-### Optimal Reference Resistor
-For maximum ADC resolution, choose the reference resistor (R_ref) in your voltage divider as the **geometric mean** of your expected FSR operating range:
+### Choosing the reference resistor
+You get the best ADC resolution when the reference resistor (R_ref) is the geometric mean of the FSR range you expect:
 
 ```
 R_ref = √(R_min × R_max)
 ```
 
-Example: for an FSR range of 10 kΩ–60 kΩ → R_ref = √(10k × 60k) ≈ 24.5 kΩ. A 22 kΩ or 27 kΩ would be better than 47 kΩ for maximising voltage swing across the working range.
+For an FSR range of 10 kΩ–60 kΩ, R_ref = √(10k × 60k) ≈ 24.5 kΩ. A 22 kΩ or 27 kΩ resistor would use more of the voltage range than our 47 kΩ.
 
-> **Note:** The absolute Ω reading will differ from the true resistor value due to ADC systematic offset (e.g. 47 kΩ reads as ~38,748 Ω). This does not affect calibration because the offset is consistent — your calibration curve absorbs it.
+> The Ω values we read are not the true ones, because the ADC has a constant offset (47 kΩ reads as ~38,748 Ω). This doesn't hurt the calibration: the offset is always the same, so the calibration curve includes it.
 
 ---
 
-## 4. Experiments Conducted
+## 4. Experiments
 
-### Recording 1 — FSR under stable force, no oversampling
+### Recording 1: FSR under stable force, no oversampling
 - **Channel:** FSR7
 - **Condition:** Stable force, no oversampling
 - **Mean:** 59,181 Ω | **Std:** 1,119 Ω | **CV:** 1.89% | **Jumps >1kΩ:** 36.5%
 
-### Recording 2 — FSR under heavier stable force, 8-sample oversampling
+### Recording 2: FSR under heavier stable force, 8-sample oversampling
 - **Channel:** FSR7
 - **Condition:** Heavier force, 8-sample average
 - **Mean:** 48,203 Ω | **Std:** 699 Ω | **CV:** 1.45% | **Jumps >1kΩ:** 27.7%
 
-### Recording 3 — FSR with fluctuating force machine, 16-sample oversampling
+### Recording 3: FSR with fluctuating force machine, 16-sample oversampling
 - **Channel:** FSR7
 - **Condition:** Force machine (unstable), 16-sample average
 - **Mean:** 45,344 Ω | **Std:** 747 Ω | **CV:** 1.65% | **Jumps >1kΩ:** 20.8%
 
-### Recording 4 — Fixed 47 kΩ resistor (ADC baseline)
+### Recording 4: Fixed 47 kΩ resistor (ADC baseline)
 - **Channel:** FSR1
-- **Condition:** Precision fixed resistor — zero mechanical input, pure ADC noise
+- **Condition:** Precision fixed resistor with nothing mechanical involved, so this is pure ADC noise
 - **Mean:** 38,748 Ω | **Std:** 160 Ω | **CV:** 0.41% | **Jumps >1kΩ:** 0.0%
-- **Significance:** This is the true ADC noise floor
+- This is the ADC noise floor
 
-### Recording 5 — 47 kΩ resistor + FSR stable force (pen + books)
+### Recording 5: 47 kΩ resistor + FSR stable force (pen + books)
 - **Channel:** FSR1 (47kΩ), FSR4 (FSR)
 - **Condition:** Fixed resistor + FSR with dead weight applied
 - **FSR1:** Std 114 Ω, CV 0.30% | **FSR4:** Std 59 Ω, CV 0.28%, MAD 19 Ω
 
-### Recording 6 — 47 kΩ resistor + FSR moderate load
+### Recording 6: 47 kΩ resistor + FSR moderate load
 - **Channels:** FSR7 (47kΩ), FSR8 (FSR)
 - **FSR7:** Std 57 Ω, CV 0.148% | **FSR8:** Std 61 Ω, CV 0.507%, MAD 12 Ω
-- **Note:** FSR8 showed creep bump (~250 samples, ~200 Ω above baseline) — std/MAD ratio 5×, confirming isolated drift event, not random noise
+- FSR8 had a creep bump (~250 samples, ~200 Ω above baseline). The std/MAD ratio of 5× points to one drift event, not random noise
 
-### Recording 7 — 47 kΩ resistor + FSR lighter load
+### Recording 7: 47 kΩ resistor + FSR lighter load
 - **Channels:** FSR7 (47kΩ), FSR8 (FSR)
 - **FSR7:** Std 57 Ω, CV 0.148% | **FSR8:** Std 23 Ω, CV 0.127%, MAD 19 Ω
-- **Best FSR recording:** std ≈ MAD, only 3–4 codes used, zero jumps
+- Best FSR recording: std ≈ MAD, only 3–4 codes used, zero jumps
 
-### Recording 8 — FSR very light load
+### Recording 8: FSR very light load
 - **Channel:** FSR8
-- **Condition:** Very light force — FSR in high-resistance, low-compression region
+- **Condition:** Very light force, so the FSR is barely compressed and its resistance is high
 - **Std:** 205 Ω | **MAD:** 143 Ω | **CV:** 0.466% | **Drift Q1→Q4:** −468 Ω
-- **Conclusion:** Clear creep drift over 51 seconds. Physical FSR material property, not ADC.
+- The signal crept clearly over 51 seconds. That comes from the FSR material, not the ADC
 
 ---
 
-## 5. Results Summary
+## 5. Results
 
 | Recording | Condition | Std Dev | MAD | CV | Drift | Verdict |
 |---|---|---|---|---|---|---|
-| Fixed 47kΩ (first) | Pure ADC | 160 Ω | — | 0.41% | None | ✅ ADC floor |
+| Fixed 47kΩ (first) | Pure ADC | 160 Ω | n/a | 0.41% | None | ✅ ADC floor |
 | Fixed 47kΩ (latest) | Pure ADC | 57 Ω | 58 Ω | 0.148% | None | ✅ ADC floor |
 | FSR pen+books | Dead weight | 59 Ω | 19 Ω | 0.282% | None | ✅ Excellent |
 | FSR moderate load | Dead weight | 23 Ω | 19 Ω | 0.127% | None | ✅ Best result |
 | FSR heavier load | Dead weight | 61 Ω | 12 Ω | 0.507% | Minor | ✅ Good |
-| FSR force machine | Machine | 699–1119 Ω | — | 1.45–1.89% | Yes | ⚠️ Machine noise |
+| FSR force machine | Machine | 699–1119 Ω | n/a | 1.45–1.89% | Yes | ⚠️ Machine noise |
 | FSR very light load | Dead weight | 205 Ω | 143 Ω | 0.466% | 468 Ω | ⚠️ Creep |
 
 ---
 
-## 6. What the Numbers Mean
-
-### Is your result good enough? — Decision rules
+## 6. Is a recording good enough?
 
 ```
-✅ GOOD — suitable for calibration:
+✅ GOOD: use it for calibration
    - Codes used ≤ 4
    - Std dev ≈ MAD (ratio < 2×)
    - CV < 0.5%
    - Jumps >1kΩ = 0%
    - No monotonic drift across quarters
 
-⚠️ MARGINAL — usable with care:
+⚠️ MARGINAL: use with care
    - Codes used 5–8
    - Std/MAD ratio 2–4×
    - CV 0.5–1.5%
-   - Some drift — wait longer before recording
+   - Some drift (wait longer before recording)
 
-❌ NOT SUITABLE — do not use as calibration point:
+❌ BAD: don't use it as a calibration point
    - CV > 1.5%
    - Jumps >1kΩ > 10%
    - Std/MAD ratio > 4× (strong creep or spike)
    - Monotonic drift visible across quarters
 ```
 
-### Noise source decomposition
-Using the fixed resistor as the ADC baseline (std = 57–160 Ω), any excess noise above that baseline comes from physical sources:
+### Where the noise comes from
+The fixed resistor gives the ADC's own noise (std = 57–160 Ω). Anything above that comes from something physical:
 
 ```
 force_variation = √(total_std² − adc_floor_std²)
 ```
 
-For the force machine recordings: force variation contributed ~65% of total noise, ADC contributed ~35%. The force machine is the bottleneck, not the ADC.
+In the force machine recordings, about 65% of the noise came from the force changing and about 35% from the ADC.
 
 ---
 
-## 7. Root Cause Analysis
+## 7. What went wrong with the force machine
 
-### Why the force machine session failed
-The resistance was changing too much for the teacher's requirements. This was caused by a combination of factors, in order of contribution:
+The resistance changed too much for what the teacher needed. There were four causes, biggest first:
 
-1. **Force machine instability** (~65% of noise) — small fluctuations in the machine's applied force translate directly to resistance changes. FSR sensors are highly sensitive near certain operating points.
-2. **FSR sensitivity curve** — at high resistance (light force), a small force change causes a disproportionately large resistance change. The sensor is more sensitive per Newton in this region.
-3. **FSR creep** — under sustained load the resistance slowly drifts as the polymer film relaxes. Worse at light loads and immediately after applying force.
-4. **ADC noise** (~35% of noise in the worst recordings, negligible with dead weights) — confirmed to be a minor contributor.
+1. The force machine isn't steady (~65% of the noise). Small changes in its force show up directly as resistance changes, and FSRs are very sensitive at some operating points.
+2. At light force (high resistance), a small change in force gives a very large change in resistance.
+3. The FSR creeps under constant load. It is worse at light loads and right after you apply the force.
+4. The ADC adds some noise: ~35% in the worst recordings, and almost nothing with dead weights.
 
-### Key insight
-The fix is not electronic — it is mechanical and procedural. The ADC is adequate. The problems are: how force is applied, which force levels are used, and how long the sensor is allowed to settle before recording.
+So the ADC is good enough. What needs to change is how we apply the force, which force levels we use, and how long we let the sensor settle before recording.
 
 ---
 
-## 8. Calibration Protocol
+## 8. How to calibrate
 
-### Recommended approach for teacher session
+You need:
+- Known weights, for example 100 g to 800 g in steps (water bottles, coins, calibration weights)
+- A kitchen scale to check each weight
+- A stiff flat plate (~20×20 mm acrylic, metal washer or hard plastic) to spread the force evenly
 
-**Equipment needed:**
-- Known weights (e.g. 100 g to 800 g in steps — water bottles, coins, calibration weights)
-- Kitchen scale to verify mass of each weight
-- Rigid flat spreader plate (~20×20 mm acrylic, metal washer, or hard plastic) to distribute force evenly
+Steps:
 
-**Step-by-step:**
+1. Put the plate flat on the FSR.
+2. Put the weight on gently. Don't drop it.
+3. Wait 10–15 seconds for the signal to settle, so creep doesn't affect the reading.
+4. Record at least 500 samples (about 5 seconds at 100 Hz).
+5. Calculate the mean Ω for that load. This is your calibration point.
+6. Write down the std dev and MAD too. If std/MAD > 3×, throw the recording away and repeat it.
+7. Take the weight off, wait 5 seconds and go to the next load.
 
-1. Place the spreader plate flat on the FSR sensor
-2. Apply weight gently — do not drop it
-3. **Wait 10–15 seconds** for the signal to fully settle (eliminates creep)
-4. Record **500+ samples** (about 5 seconds at 100 Hz)
-5. Calculate **mean Ω** for that load — this is your calibration point
-6. Also record **std dev and MAD** — if std/MAD > 3×, discard and repeat
-7. Remove weight, wait 5 seconds, repeat for next load level
+Aim for 10–25 kΩ (moderate to firm force). Avoid anything above 35 kΩ (very light force), where creep makes the readings unstable.
 
-**Target operating range:** 10–25 kΩ resistance (moderate-to-firm force). Avoid calibrating in the >35 kΩ region (very light force) — creep makes readings unstable there.
+Use at least 6–8 force levels spread over the range you expect.
 
-**Minimum calibration points:** 6–8 force levels spread across your expected range.
-
-**Force → Mass conversion:**
+To convert mass to force:
 ```
 Force (N) = Mass (kg) × 9.81
 Example: 500 g = 0.5 kg × 9.81 = 4.905 N
 ```
 
-### Why dead weights are better than the force machine (for building the curve)
-Dead weights = constant static force = stable resistance. The force machine has small fluctuations that introduce variation. With 500 samples and the mean, the machine's noise averages out — but dead weights give cleaner individual points. Use dead weights to build the curve, use the force machine to verify specific points.
+### Why dead weights work better than the force machine
+A dead weight pushes with the same force all the time, so the resistance stays stable. The force machine wobbles a little. Averaging 500 samples removes most of that, but dead weights still give cleaner points. Build the curve with dead weights, then use the force machine to check a few points.
 
-### Using the force machine effectively
-If the teacher insists on the force machine:
-- Collect **500–1000 samples** per setpoint (not just a few)
-- Discard the **first 100 samples** (settling time)
-- Use the **mean** of the remainder as the calibration point
-- Record the **std dev** — this is your uncertainty estimate
-- Confirm that `std/MAD < 3` before accepting the point
+### If the teacher wants the force machine
+- Collect 500–1000 samples per setpoint, not just a few
+- Drop the first 100 samples (settling time)
+- Use the mean of the rest as the calibration point
+- Write down the std dev as your uncertainty
+- Only accept the point if `std/MAD < 3`
 
 ---
 
-## 9. Hardware Decision
+## 9. Do we need new hardware?
 
-### Should you switch to ADS1115 or Arduino Nano?
-
-**Decision: No hardware change needed before the next session.**
+Not before the next session.
 
 | Option | Benefit | Cost | Verdict |
 |---|---|---|---|
-| Keep ESP32 ADC | No work needed, system is working | None | ✅ Recommended |
-| Add ADS1115 | ~5× lower noise floor (~10–20 Ω) | New I²C wiring, new library, new firmware | ❌ Not yet — noise is not the bottleneck |
-| Switch to Arduino Nano | Slightly better ADC linearity (ENOB ~9.5 bits) | Rewrite entire codebase, lose WiFi/WebSocket | ❌ Not worth it |
+| Keep the ESP32 ADC | It already works | None | ✅ Recommended |
+| Add an ADS1115 | ~5× lower noise floor (~10–20 Ω) | New I²C wiring, new library, new firmware | ❌ Not yet, the ADC noise isn't what limits us |
+| Switch to an Arduino Nano | Slightly better ADC linearity (ENOB ~9.5 bits) | Rewrite all the code, lose WiFi/WebSocket | ❌ Not worth it |
 
-**Evidence:** Best FSR recording achieved std = 23 Ω, MAD = 19 Ω, CV = 0.127% with the current ESP32 ADC. Commercial insole systems (e.g. XSENSOR) specify ±5% accuracy. The current system is already ~10× better than commercial benchmarks.
+Our best FSR recording had std = 23 Ω, MAD = 19 Ω and CV = 0.127% with the ESP32 ADC. Commercial insoles (XSENSOR for example) promise ±5% accuracy. Those two numbers measure different things: CV is noise, and ±5% is accuracy, so we can only compare them properly once the calibration curve is done.
 
-**When to revisit ADS1115:** If after completing the calibration curve the scatter between measured and predicted force exceeds your acceptable error threshold, *then* try the ADS1115. At that point you will have a specific, measured reason to upgrade.
+Look at the ADS1115 again if the finished curve still has more error between measured and predicted force than you can accept. Then you have a measured reason to upgrade.
 
 ### ADC calibration library (`esp_adc_cal`)
-Not needed for this application. The library corrects absolute voltage accuracy. Since your system uses a **relative mapping** (ADC reading → resistance → force via calibration curve), systematic ADC offsets cancel out in the calibration step. The current 38,748 Ω reading from a 47 kΩ resistor is a known offset — it is consistent and baked into the calibration automatically.
+We don't need it. The library corrects the absolute voltage, but we only map ADC reading → resistance → force through the calibration curve, so a constant offset cancels out. The 47 kΩ resistor that reads as 38,748 Ω is one example.
 
-Only use `esp_adc_cal` if you need readings to match true physical Ω values across multiple boards without recalibration.
-
----
-
-## 10. Academic References
-
-These papers support the methodology and confirm that the system's noise level is within accepted standards for gait analysis research:
-
-1. **IEEE Std 1057** — Standard for Digitizing Waveform Recorders. Defines ENOB as the formal metric for ADC real-world performance.
-
-2. **Vecchi et al.** — Experimental evaluation of two commercial force sensors for applications in biomechanics and motor control. Documents FSR non-linearity, creep, hysteresis and repeatability characteristics. Confirms FSR sensors exhibit inherent drift under sustained load.
-
-3. **Shu et al.** — *Sensors*, 2010 — Smart insole validation study. Reports minimum detectable force differences of 4.5–10.7% for gait analysis. The current system's CV of 0.13–0.51% is well within this threshold.
-
-4. **Majumder et al.** — *Sensors* 20(4):957, 2020 (doi: 10.3390/s20040957) — Wearable sensors for remote health monitoring. Establishes ±5% full-scale error as acceptable for commercial pressure insoles.
-
-5. **Wan et al.** — PMC8986131 — Ground reaction force and centre of pressure prediction using low-cost FSR insoles. Demonstrates >30% accuracy improvement using supervised learning to map FSR resistance to force. Validates the calibration approach used in this project.
+Use `esp_adc_cal` only if readings must match true Ω values on several boards without calibrating each one.
 
 ---
 
-## 11. Checklist for Next Teacher Session
+## 10. References
+
+1. **IEEE Std 1057**, Standard for Digitizing Waveform Recorders. Defines ENOB as the measure of an ADC's real performance.
+
+2. **Vecchi et al.**, Experimental evaluation of two commercial force sensors for applications in biomechanics and motor control. Measures how non-linear and repeatable FSRs are, and how much they creep and show hysteresis. Confirms that they drift under constant load.
+
+3. **Shu et al.**, *Sensors*, 2010. Smart insole validation study. Reports minimum detectable force differences of 4.5–10.7% for gait analysis. Our CV is 0.13–0.51%.
+
+4. **Majumder et al.**, *Sensors* 20(4):957, 2020 (doi: 10.3390/s20040957). Wearable sensors for remote health monitoring. Gives ±5% full-scale error as acceptable for commercial pressure insoles.
+
+5. **Wan et al.**, PMC8986131. Predicts ground reaction force and centre of pressure with low-cost FSR insoles. Supervised learning from FSR resistance to force improved accuracy by more than 30%, which supports calibrating the way we do here.
+
+---
+
+## 11. Checklist for the next teacher session
 
 ### Before going to the lab
 - [ ] Verify firmware has 16-sample oversampling active
@@ -297,7 +286,7 @@ These papers support the methodology and confirm that the system's noise level i
 - [ ] Confirm reference resistor value in voltage divider formula matches actual measured value
 
 ### At the lab
-- [ ] Record a 30-second baseline with no load — check all channels are quiet
+- [ ] Record a 30-second baseline with no load and check that all channels are quiet
 - [ ] For each calibration weight:
   - [ ] Apply weight with spreader plate
   - [ ] Wait 10–15 seconds before recording
@@ -323,11 +312,11 @@ Reject and re-do if:
 ```
 
 ### What to show the teacher
-1. **The ADC is adequate** — fixed resistor recording: std = 57 Ω, CV = 0.148%, zero jumps over 1kΩ
-2. **Previous session failure was force stability, not hardware** — force machine contributed ~65% of noise vs ~35% from ADC
-3. **Protocol produces stable readings** — dead weight recordings: std 23–61 Ω, consistent with ADC floor
-4. **System meets published standards** — commercial insoles target ±5%, current system achieves CV < 0.5%
+1. The ADC is good enough: the fixed resistor recording has std = 57 Ω, CV = 0.148% and no jumps over 1kΩ.
+2. The last session failed because the force wasn't stable. The force machine caused ~65% of the noise and the ADC ~35%.
+3. With dead weights the readings are stable: std 23–61 Ω, about the same as the ADC alone.
+4. The noise is low (CV about 0.5% or less). Commercial insoles aim for ±5% accuracy, and we can compare against that after the calibration.
 
 ---
 
-*Document generated from experimental data collected during ADMIRE insole ADC validation, May 2026.*
+*Measured during the ADMIRE insole ADC tests, May 2026.*
